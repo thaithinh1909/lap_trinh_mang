@@ -1,0 +1,9 @@
+target/
+data/
+client-data/
+downloads/
+*.class
+*.jar
+.idea/
+.vscode/
+toan_bo_code.txt
