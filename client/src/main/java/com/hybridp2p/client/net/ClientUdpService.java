@@ -62,6 +62,7 @@ public class ClientUdpService {
     private volatile boolean running;
 
     private volatile Consumer<PeerInfo> onLanPeerDiscovered;
+    private volatile Consumer<String> onLanPeerOffline;
     private volatile TypingListener onTypingReceived;
     private volatile VoicePacketListener onVoicePacketReceived;
     private volatile GroupVoicePacketListener onGroupVoicePacketReceived;
@@ -262,7 +263,16 @@ public class ClientUdpService {
                 discoveryListenerSocket.receive(packet);
                 String json = new String(packet.getData(), packet.getOffset(), packet.getLength(), StandardCharsets.UTF_8);
                 UdpDiscoveryPacket req = GsonUtil.fromJson(json, UdpDiscoveryPacket.class);
-                if (req == null || !UdpDiscoveryPacket.TYPE_REQUEST.equals(req.getType())) {
+                if (req == null) {
+                    continue;
+                }
+                if ("OFFLINE".equals(req.getType())) {
+                    if (onLanPeerOffline != null && req.getUsername() != null && !req.getUsername().isBlank()) {
+                        onLanPeerOffline.accept(req.getUsername());
+                    }
+                    continue;
+                }
+                if (!UdpDiscoveryPacket.TYPE_REQUEST.equals(req.getType())) {
                     continue;
                 }
                 // Ignore self broadcast
@@ -336,6 +346,24 @@ public class ClientUdpService {
                 dynamicSocket.send(new DatagramPacket(bytes, bytes.length, ownLan, ProtocolConstants.UDP_DISCOVERY_PORT));
             }
         } catch (IOException ignored) {
+        }
+    }
+
+    public void sendLanOfflineBroadcast() {
+        if (!running || dynamicSocket == null || dynamicSocket.isClosed()) {
+            return;
+        }
+        UdpDiscoveryPacket packet = new UdpDiscoveryPacket();
+        packet.setType("OFFLINE");
+        packet.setUsername(context.getUsername());
+
+        byte[] bytes = GsonUtil.toJson(packet).getBytes(StandardCharsets.UTF_8);
+        for (InetAddress broadcastAddr : NetworkUtil.getBroadcastAddresses()) {
+            try {
+                dynamicSocket.send(new DatagramPacket(
+                        bytes, bytes.length, broadcastAddr, ProtocolConstants.UDP_DISCOVERY_PORT));
+            } catch (IOException ignored) {
+            }
         }
     }
 
@@ -413,6 +441,10 @@ public class ClientUdpService {
         this.onLanPeerDiscovered = onLanPeerDiscovered;
     }
 
+    public void setOnLanPeerOffline(Consumer<String> onLanPeerOffline) {
+        this.onLanPeerOffline = onLanPeerOffline;
+    }
+
     public void setOnTypingReceived(TypingListener onTypingReceived) {
         this.onTypingReceived = onTypingReceived;
     }
@@ -430,6 +462,7 @@ public class ClientUdpService {
     }
 
     public void stop() {
+        sendLanOfflineBroadcast();
         running = false;
         if (heartbeatScheduler != null) {
             heartbeatScheduler.shutdownNow();

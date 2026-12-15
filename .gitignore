@@ -7,3 +7,6 @@ downloads/
 .idea/
 .vscode/
 toan_bo_code.txt
+# mvn -pl server exec:java
+# mvn -pl client exec:java
+# mvn -pl admin exec:java

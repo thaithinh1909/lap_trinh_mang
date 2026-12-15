@@ -81,6 +81,7 @@ import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.awt.image.BufferedImage;
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -140,6 +141,7 @@ public class ClientMainFrame extends JFrame {
 
     private final Map<String, PeerInfo> serverPeers = new ConcurrentHashMap<>();
     private final Map<String, PeerInfo> lanDiscoveredPeers = new ConcurrentHashMap<>();
+    private final Map<String, Long> peerLastSeenMs = new ConcurrentHashMap<>();
     private final Map<String, GroupInfo> groupsById = new LinkedHashMap<>();
     private final Map<String, Integer> unreadCounts = new ConcurrentHashMap<>();
     private final Map<String, List<JComponent>> conversationItems = new LinkedHashMap<>();
@@ -165,6 +167,7 @@ public class ClientMainFrame extends JFrame {
     private int hoveredGroupIndex = -1;
     private boolean hoveredPublicCard = false;
     private boolean hoveredAdminSupportCard = false;
+    private Timer lanDiscoveryTimer;
 
     // Navigation Rail widgets
     private JPanel navRailPanel;
@@ -334,12 +337,48 @@ public class ClientMainFrame extends JFrame {
             if (closing) {
                 return;
             }
-            closing = true;
-            backgroundExecutor.submit(this::shutdownServicesOnly);
-            JOptionPane.showMessageDialog(this,
-                    reason + "\nVui lòng đăng nhập lại.",
-                    "Mất kết nối Server", JOptionPane.ERROR_MESSAGE);
-            returnToLogin();
+            long now = System.currentTimeMillis();
+            for (Map.Entry<String, PeerInfo> entry : serverPeers.entrySet()) {
+                PeerInfo peer = entry.getValue();
+                peer.setLanDiscovered(true);
+                lanDiscoveredPeers.put(entry.getKey(), peer);
+                peerLastSeenMs.put(entry.getKey(), now);
+            }
+            serverPeers.clear();
+            refreshSidebarLists();
+            updateActiveHeaderSubtitle();
+            refreshInspector();
+            String conversationKey = activeConversationKey != null
+                    ? activeConversationKey
+                    : LocalHistoryManager.PUBLIC_CHANNEL_KEY;
+            appendSystemNotice(conversationKey,
+                    reason + " Tiếp tục hoạt động P2P trong mạng LAN.");
+
+            if (lanDiscoveryTimer == null) {
+                lanDiscoveryTimer = new Timer(3000, e -> {
+                    udpService.sendLanDiscoveryBroadcast();
+                    long currentTime = System.currentTimeMillis();
+                    boolean removedAny = lanDiscoveredPeers.entrySet().removeIf(entry -> {
+                        Long lastSeen = peerLastSeenMs.get(entry.getKey());
+                        if (lastSeen == null || currentTime - lastSeen > 10_000) {
+                            peerLastSeenMs.remove(entry.getKey());
+                            PeerInfo peer = peerNetwork.getKnownPeer(entry.getValue().getUsername());
+                            if (peer != null) {
+                                peer.setOnline(false);
+                            }
+                            return true;
+                        }
+                        return false;
+                    });
+                    if (removedAny) {
+                        refreshSidebarLists();
+                    }
+                });
+                lanDiscoveryTimer.setInitialDelay(0);
+            }
+            if (!lanDiscoveryTimer.isRunning()) {
+                lanDiscoveryTimer.start();
+            }
         }));
 
         serverClient.setOnBlockListUpdate((byUser, blocked) -> SwingUtilities.invokeLater(() -> {
@@ -389,8 +428,23 @@ public class ClientMainFrame extends JFrame {
                 SwingUtilities.invokeLater(() -> groupVoiceCallManager.handleGroupVoiceParticipantsPush(groupId, participants)));
 
         udpService.setOnLanPeerDiscovered(peer -> SwingUtilities.invokeLater(() -> {
-            lanDiscoveredPeers.put(peer.getUsername().toLowerCase(), peer);
+            String usernameKey = peer.getUsername().toLowerCase();
+            lanDiscoveredPeers.put(usernameKey, peer);
+            peerLastSeenMs.put(usernameKey, System.currentTimeMillis());
             peerNetwork.updateKnownPeer(peer);
+            refreshSidebarLists();
+        }));
+
+        udpService.setOnLanPeerOffline(username -> SwingUtilities.invokeLater(() -> {
+            String usernameKey = username.toLowerCase();
+            lanDiscoveredPeers.remove(usernameKey);
+            serverPeers.remove(usernameKey);
+            peerLastSeenMs.remove(usernameKey);
+            PeerInfo peer = peerNetwork.getKnownPeer(username);
+            if (peer != null) {
+                peer.setOnline(false);
+            }
+            peerNetwork.closePeerConnections(username);
             refreshSidebarLists();
         }));
 
@@ -1748,6 +1802,21 @@ public class ClientMainFrame extends JFrame {
         refreshSidebarLists();
     }
 
+    private List<PeerInfo> getGroupPeers(GroupInfo group) throws IOException {
+        if (serverClient.isConnected()) {
+            return serverClient.getGroupMembers(group.getGroupId());
+        }
+
+        List<PeerInfo> members = new ArrayList<>();
+        for (String username : group.getMembers()) {
+            PeerInfo peer = peerNetwork.getKnownPeer(username);
+            if (peer != null && peer.isOnline()) {
+                members.add(peer);
+            }
+        }
+        return members;
+    }
+
     private void refreshSidebarLists() {
         String filter = searchField.getText().trim().toLowerCase();
         String selectedPeerUsername = activePeer != null ? activePeer.getUsername() : null;
@@ -2423,7 +2492,7 @@ public class ClientMainFrame extends JFrame {
 
             backgroundExecutor.submit(() -> {
                 try {
-                    List<PeerInfo> members = serverClient.getGroupMembers(group.getGroupId());
+                    List<PeerInfo> members = getGroupPeers(group);
                     peerNetwork.sendGroupChat(group.getGroupId(), group.getGroupName(), members, msg);
                 } catch (Exception ex) {
                     SwingUtilities.invokeLater(() -> appendSystemNotice(
@@ -2618,7 +2687,7 @@ public class ClientMainFrame extends JFrame {
                 if (isPublicSnap) {
                     peerNetwork.sendImageToPeers(new ArrayList<>(serverPeers.values()), file, localMsg);
                 } else if (groupSnap != null) {
-                    List<PeerInfo> members = serverClient.getGroupMembers(groupSnap.getGroupId());
+                    List<PeerInfo> members = getGroupPeers(groupSnap);
                     peerNetwork.sendImageToPeers(members, file, localMsg);
                 } else if (peerSnap != null) {
                     peerNetwork.sendImageToPeer(peerSnap, file, localMsg);
@@ -2856,7 +2925,7 @@ public class ClientMainFrame extends JFrame {
             new SwingWorker<List<PeerInfo>, Void>() {
                 @Override
                 protected List<PeerInfo> doInBackground() throws Exception {
-                    return serverClient.getGroupMembers(group.getGroupId());
+                    return getGroupPeers(group);
                 }
 
                 @Override
@@ -3099,6 +3168,9 @@ public class ClientMainFrame extends JFrame {
         SwingUtilities.invokeLater(() -> {
             typingClearTimer.stop();
             typingPulseTimer.stop();
+            if (lanDiscoveryTimer != null) {
+                lanDiscoveryTimer.stop();
+            }
             voiceCallDialog.closeDialog();
             groupVoiceCallDialog.closeDialog();
             videoCallDialog.closeDialog();

@@ -200,16 +200,29 @@ public class PeerNetworkManager {
 
             String claimedUser = handshake.getSender();
             String claimedToken = handshake.getSessionToken();
-            ServerControlClient.PeerVerificationResult ver = serverClient.verifyPeerTokenDetailed(claimedUser, claimedToken);
-            if (ver == null || ver.getPeer() == null) {
-                String rejectMsg = (ver != null && ver.isBlocked() && ver.getMessage() != null)
-                        ? ver.getMessage()
-                        : "Xác thực sessionToken peer thất bại.";
-                sendHandshakeAck(out, false, rejectMsg);
-                socket.close();
-                return;
+            PeerInfo verifiedPeer;
+            if (serverClient.isConnected()) {
+                ServerControlClient.PeerVerificationResult ver =
+                        serverClient.verifyPeerTokenDetailed(claimedUser, claimedToken);
+                if (ver == null || ver.getPeer() == null) {
+                    String rejectMsg = (ver != null && ver.isBlocked() && ver.getMessage() != null)
+                            ? ver.getMessage()
+                            : "Xác thực sessionToken peer thất bại.";
+                    sendHandshakeAck(out, false, rejectMsg);
+                    socket.close();
+                    return;
+                }
+                verifiedPeer = ver.getPeer();
+            } else {
+                verifiedPeer = claimedToken != null && !claimedToken.isBlank()
+                        ? getKnownPeer(claimedUser)
+                        : null;
+                if (verifiedPeer == null) {
+                    sendHandshakeAck(out, false, "Không thể xác thực peer khi Server ngoại tuyến.");
+                    socket.close();
+                    return;
+                }
             }
-            PeerInfo verifiedPeer = ver.getPeer();
             if (context.isBlockedEitherWayLocal(verifiedPeer.getUsername())) {
                 sendHandshakeAck(out, false, "Bạn đã bị người này chặn hoặc đang chặn người này");
                 socket.close();

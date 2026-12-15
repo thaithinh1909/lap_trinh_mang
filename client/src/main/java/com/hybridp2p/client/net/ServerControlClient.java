@@ -102,6 +102,10 @@ public class ServerControlClient {
         this.onAdminDirectMessage = onAdminDirectMessage;
     }
 
+    public boolean isConnected() {
+        return running && socket != null && !socket.isClosed();
+    }
+
     public TcpPacket connectAndRegister() throws IOException {
         socket = new Socket();
         socket.connect(new InetSocketAddress(context.getServerIp(), ProtocolConstants.TCP_SERVER_PORT), 3000);
